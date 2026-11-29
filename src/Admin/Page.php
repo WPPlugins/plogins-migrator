@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Migrator\Admin;
 
+use Migrator\Support\Access;
 use Migrator\Contract\HasHooks;
 
 defined('ABSPATH') || exit;
@@ -33,18 +34,25 @@ final class Page implements HasHooks
     }
 
     /**
-     * Add a quick "Settings" link to the plugin's row on the Plugins screen.
+     * Shortcuts to the plugin's screens on the Plugins list.
      *
      * @param array<int|string, string> $links Existing action links.
      * @return array<int|string, string>
      */
     public function actionLinks(array $links): array
     {
-        array_unshift($links, sprintf(
-            '<a href="%s">%s</a>',
-            esc_url(admin_url('admin.php?page=' . self::SLUG)),
-            esc_html__('Settings', 'plogins-migrator'),
-        ));
+        $screens = [
+            self::SLUG => __('Settings', 'plogins-migrator'),
+            \Migrator\Backup\Scheduler::PAGE_SLUG => __('Scheduled Backups', 'plogins-migrator'),
+            \Migrator\Reprint\Source::PAGE_SLUG => __('Pull and Push', 'plogins-migrator'),
+            DeployPage::PAGE_SLUG => __('Deploy', 'plogins-migrator'),
+        ];
+
+        $ours = [];
+        foreach ($screens as $slug => $label) {
+            $ours[] = sprintf('<a href="%s">%s</a>', esc_url(admin_url('admin.php?page=' . $slug)), esc_html($label));
+        }
+        array_unshift($links, ...$ours);
 
         return $links;
     }
@@ -62,7 +70,7 @@ final class Page implements HasHooks
         $hook = add_menu_page(
             $label,
             $label,
-            'manage_options',
+            Access::capability(),
             self::SLUG,
             [$this, 'render'],
             'dashicons-migrate',
@@ -94,6 +102,7 @@ final class Page implements HasHooks
             'nonce'   => wp_create_nonce('migrator'),
             'i18n'    => [
                 'preparing'     => __('Preparing…', 'plogins-migrator'),
+                'dumping'       => __('Exporting the database…', 'plogins-migrator'),
                 'archiving'     => __('Archiving files…', 'plogins-migrator'),
                 'done'          => __('Backup ready.', 'plogins-migrator'),
                 'failed'        => __('Export failed.', 'plogins-migrator'),
@@ -107,6 +116,8 @@ final class Page implements HasHooks
                 'filesWord'     => __('files', 'plogins-migrator'),
                 'noBackups'     => __('No backups stored on this site yet.', 'plogins-migrator'),
                 'download'      => __('Download', 'plogins-migrator'),
+                'downloadTar'   => __('Download .tar.gz', 'plogins-migrator'),
+                'downloadTarHint' => __('A standard archive that opens without Migrator. To restore with Migrator, use Download.', 'plogins-migrator'),
                 'restore'       => __('Restore', 'plogins-migrator'),
                 'deleteWord'    => __('Delete', 'plogins-migrator'),
                 'confirmDelete' => __('Delete this backup? This cannot be undone.', 'plogins-migrator'),

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Migrator\Engine\Export;
 
+use Migrator\Engine\Files\FileScanner;
+
 defined('ABSPATH') || exit;
 
 /**
@@ -22,6 +24,7 @@ final class ExportOptions
 
     private const KEYS = [
         'no_database',
+        'no_files',
         'no_media',
         'no_themes',
         'no_inactive_themes',
@@ -42,22 +45,34 @@ final class ExportOptions
     /** @var string[] Specific wp-content-relative paths the user chose to leave out. */
     private array $paths;
 
+    /** @var string[] File name patterns ("*.log", "*.zip") to leave out anywhere. */
+    private array $patterns;
+
+    /** Files larger than this many megabytes are left out; 0 means no limit. */
+    private int $maxFileMb;
+
     /**
      * @param array<string, bool> $flags
-     * @param string[]            $tables Exact table names to skip.
-     * @param string[]            $paths  wp-content-relative paths to prune.
+     * @param string[]            $tables    Exact table names to skip.
+     * @param string[]            $paths     wp-content-relative paths to prune.
+     * @param string[]            $patterns  File name patterns to leave out.
+     * @param int                 $maxFileMb Largest file to keep, in MB; 0 keeps all.
      */
-    public function __construct(array $flags = [], array $tables = [], array $paths = [])
+    public function __construct(array $flags = [], array $tables = [], array $paths = [], array $patterns = [], int $maxFileMb = 0)
     {
-        $this->flags  = $flags;
-        $this->tables = $tables;
-        $this->paths  = $paths;
+        $this->flags     = $flags;
+        $this->tables    = $tables;
+        $this->paths     = $paths;
+        $this->patterns  = $patterns;
+        $this->maxFileMb = max(0, $maxFileMb);
     }
 
     /**
      * Build from a raw request/CLI array, coercing values to booleans and
      * ignoring unknown keys. Accepts optional `exclude_tables` and
-     * `exclude_paths` lists for table- and file-level exclusion.
+     * `exclude_paths` lists for table- and file-level exclusion, an
+     * `exclude_patterns` list (or comma/newline separated string) of file name
+     * patterns, and `max_file_mb` for a per-file size limit.
      *
      * @param array<string, mixed> $raw
      */
@@ -71,7 +86,42 @@ final class ExportOptions
         $tables = self::cleanList($raw['exclude_tables'] ?? []);
         $paths  = self::cleanList($raw['exclude_paths'] ?? []);
 
-        return new self($flags, $tables, $paths);
+        return new self($flags, $tables, $paths, self::patternList($raw['exclude_patterns'] ?? []), (int) ($raw['max_file_mb'] ?? 0));
+    }
+
+    /**
+     * Normalise file name patterns typed as a list or as one comma/newline
+     * separated string. A path separator is dropped: patterns match a file's
+     * name, and the folder tree already covers paths.
+     *
+     * @return string[]
+     */
+    public static function patternList(mixed $value): array
+    {
+        if (is_string($value)) {
+            $value = preg_split('/[,\r\n]+/', $value) ?: [];
+        }
+
+        return array_values(array_filter(
+            self::cleanList($value),
+            static fn (string $p): bool => ! str_contains($p, '/') && ! str_contains($p, '\\'),
+        ));
+    }
+
+    /**
+     * @return string[] File name patterns to leave out, matched with fnmatch().
+     */
+    public function fileExcludePatterns(): array
+    {
+        return $this->patterns;
+    }
+
+    /**
+     * Largest file kept in the archive, in bytes; 0 means no limit.
+     */
+    public function maxFileBytes(): int
+    {
+        return $this->maxFileMb * 1024 * 1024;
     }
 
     /**
@@ -115,6 +165,60 @@ final class ExportOptions
     public function toArray(): array
     {
         return $this->flags;
+    }
+
+    /**
+     * What every backup leaves out unless a site filters it back in: folder
+     * names skipped anywhere, wp-content-relative folders (a * matches any
+     * characters), and log files above a size. Caches rebuild themselves, other
+     * backup plugins' archives would nest whole backups inside this one, and a
+     * temporary folder is stale the moment it is copied.
+     *
+     * @return array{names: list<string>, paths: list<string>, log_mb: int}
+     */
+    public static function defaultExcludes(): array
+    {
+        $defaults = [
+            'names'  => ['node_modules', '.git', '.DS_Store'],
+            'paths'  => [
+                'cache', 'et-cache', 'litespeed', 'wfcache', 'w3tc', 'wpo-cache', 'upgrade', 'upgrade-temp-backup', 'tmp',
+                'updraft', 'ai1wm-backups', 'backups-dup-lite', 'backups-dup-pro', 'wpvividbackups', 'backup-db', 'backwpup-*',
+                'uploads/backwpup-*', 'uploads/backupbuddy_backups', 'uploads/wp-staging/backups',
+            ],
+            'log_mb' => 10,
+        ];
+
+        /**
+         * Filters what every backup leaves out by default. Remove an entry to
+         * back it up again, for example 'cache' from paths.
+         *
+         * @param array{names: list<string>, paths: list<string>, log_mb: int} $defaults
+         */
+        $filtered = (array) apply_filters('migrator/default_excludes', $defaults);
+
+        return [
+            'names'  => self::cleanList($filtered['names'] ?? []),
+            'paths'  => self::cleanList($filtered['paths'] ?? []),
+            'log_mb' => max(0, (int) ($filtered['log_mb'] ?? 0)),
+        ];
+    }
+
+    /**
+     * The scanner that walks wp-content for this export.
+     *
+     * @param string[] $skipAbs Absolute paths left out as well (the backups folder, the archive itself).
+     */
+    public function scanner(array $skipAbs = []): FileScanner
+    {
+        $defaults = self::defaultExcludes();
+
+        return new FileScanner(
+            $defaults['names'],
+            array_merge($skipAbs, $this->fileExcludePaths()),
+            $this->fileExcludePatterns(),
+            $this->maxFileBytes(),
+            $defaults['log_mb'] * 1024 * 1024,
+        );
     }
 
     public function excludeDatabase(): bool
@@ -182,7 +286,15 @@ final class ExportOptions
      */
     public function fileExcludePaths(): array
     {
-        $paths = [];
+        // The debug log, always: it is often hundreds of megabytes, it is
+        // being written while the backup runs, and it can hold request data
+        // nobody meant to ship to another host.
+        $paths = [untrailingslashit((string) WP_CONTENT_DIR) . '/debug.log'];
+        // Read through constant(): WP_DEBUG_LOG is true/false or a file path.
+        $log = defined('WP_DEBUG_LOG') ? constant('WP_DEBUG_LOG') : null;
+        if (is_string($log) && '' !== $log) {
+            $paths[] = $log;
+        }
 
         if ($this->is('no_media')) {
             $uploads = wp_get_upload_dir();
@@ -211,9 +323,17 @@ final class ExportOptions
             $paths[] = untrailingslashit((string) WP_CONTENT_DIR) . '/cache';
         }
 
+        $content = untrailingslashit((string) WP_CONTENT_DIR);
+        foreach (self::defaultExcludes()['paths'] as $rel) {
+            $rel = ltrim($rel, '/');
+            if (str_contains($rel, '..')) {
+                continue;
+            }
+            $paths = array_merge($paths, str_contains($rel, '*') ? (glob($content . '/' . $rel, GLOB_ONLYDIR) ?: []) : [$content . '/' . $rel]);
+        }
+
         // Paths the user picked explicitly, resolved under wp-content. Anything
         // that tries to climb out with ".." or an absolute path is ignored.
-        $content = untrailingslashit((string) WP_CONTENT_DIR);
         foreach ($this->paths as $rel) {
             $rel = ltrim(str_replace('\\', '/', $rel), '/');
             if ('' === $rel || str_contains($rel, '..')) {

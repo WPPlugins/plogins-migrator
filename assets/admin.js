@@ -1,4 +1,30 @@
 /* Migrator admin, resumable export driver. Vanilla JS, no dependencies. */
+
+/* The parts of a backup to restore, read from the shared "What to restore" boxes. */
+function migratorRestoreParts() {
+	'use strict';
+	return Array.prototype.map.call(
+		document.querySelectorAll( 'input[name="migrator_restore_part"]:checked' ),
+		function ( el ) { return el.value; }
+	).join( ',' );
+}
+
+/* Restore request fields: the parts, safe mode and an optional new password. */
+function migratorRestoreFields() {
+	'use strict';
+	var safe = document.getElementById( 'migrator-safe-mode' );
+	var user = document.getElementById( 'migrator-admin-user' );
+	var pass = document.getElementById( 'migrator-admin-password' );
+	var out = { components: migratorRestoreParts() };
+	if ( safe && safe.checked ) {
+		out.safe_mode = '1';
+	}
+	if ( pass && pass.value ) {
+		out.admin_user = user ? user.value : '';
+		out.admin_password = pass.value;
+	}
+	return out;
+}
 ( function () {
 	'use strict';
 
@@ -12,7 +38,6 @@
 
 	var progress = document.getElementById( 'migrator-export-progress' );
 	var bar = progress.querySelector( '.migrator-progress__bar' );
-	var fill = document.getElementById( 'migrator-export-fill' );
 	var status = document.getElementById( 'migrator-export-status' );
 	var result = document.getElementById( 'migrator-export-result' );
 	var resultMsg = document.getElementById( 'migrator-export-result-msg' );
@@ -39,8 +64,7 @@
 	}
 
 	function setProgress( percent, message ) {
-		fill.style.width = percent + '%';
-		bar.setAttribute( 'aria-valuenow', String( percent ) );
+		bar.value = percent;
 		status.textContent = message + ' ' + percent + '%';
 	}
 
@@ -65,6 +89,10 @@
 			resultMsg.classList.add( 'is-error' );
 			resultMsg.textContent += ' ' + job.encryptionError;
 		}
+		// Files that were unreadable or changed mid-copy are named, not hidden.
+		if ( job.warnings && job.warnings.length ) {
+			resultMsg.textContent += ' ' + job.warnings.join( ' ' );
+		}
 		download.hidden = false;
 		download.setAttribute( 'href', job.download );
 		download.setAttribute( 'download', job.fileName || 'backup.migrator' );
@@ -82,7 +110,7 @@
 				return;
 			}
 			var job = res.data;
-			setProgress( job.percent, i18n.archiving || 'Archiving files…' );
+			setProgress( job.percent, 'db' === job.phase ? ( i18n.dumping || 'Exporting the database…' ) : ( i18n.archiving || 'Archiving files…' ) );
 			if ( job.done ) {
 				finish( job );
 			} else {
@@ -93,13 +121,13 @@
 		} );
 	}
 
-	startBtn.addEventListener( 'click', function () {
-		startBtn.disabled = true;
-		result.hidden = true;
-		resultMsg.classList.remove( 'is-error' );
-		progress.hidden = false;
-		setProgress( 0, i18n.preparing || 'Preparing…' );
+	var check = document.getElementById( 'migrator-export-check' );
+	var checkList = document.getElementById( 'migrator-export-check-list' );
+	var excludeBtn = document.getElementById( 'migrator-export-exclude-sensitive' );
+	var continueBtn = document.getElementById( 'migrator-export-continue' );
+	var pending = null;
 
+	function exportOptions() {
 		var opts = {};
 		document.querySelectorAll( '.migrator-export-opt:checked' ).forEach( function ( cb ) {
 			opts[ 'options[' + cb.value + ']' ] = '1';
@@ -111,6 +139,31 @@
 		var pi = 0;
 		document.querySelectorAll( '.migrator-export-path:checked' ).forEach( function ( cb ) {
 			opts[ 'options[exclude_paths][' + pi++ + ']' ] = cb.value;
+		} );
+		var pat = document.getElementById( 'migrator-exclude-patterns' );
+		if ( pat && pat.value.trim() ) {
+			opts[ 'options[exclude_patterns]' ] = pat.value;
+		}
+		var maxMb = document.getElementById( 'migrator-max-file-mb' );
+		if ( maxMb && parseInt( maxMb.value, 10 ) > 0 ) {
+			opts[ 'options[max_file_mb]' ] = String( parseInt( maxMb.value, 10 ) );
+		}
+		return opts;
+	}
+
+	function runExport( opts, extraPaths ) {
+		if ( check ) {
+			check.hidden = true;
+		}
+		progress.hidden = false;
+		setProgress( 0, i18n.preparing || 'Preparing…' );
+
+		var pi = 0;
+		while ( opts[ 'options[exclude_paths][' + pi + ']' ] !== undefined ) {
+			pi++;
+		}
+		( extraPaths || [] ).forEach( function ( p ) {
+			opts[ 'options[exclude_paths][' + pi++ + ']' ] = p;
 		} );
 		var comp = document.querySelector( 'input[name="migrator-compress"]:checked' );
 		if ( comp && comp.value === 'gzip' ) {
@@ -132,6 +185,70 @@
 			loop();
 		} ).catch( function () {
 			fail();
+		} );
+	}
+
+	// Named before the backup is made: credentials and dumps that would travel
+	// with it, and files that tend to cause trouble. A failed check never
+	// stands in the way of the backup.
+	function showCheck( opts, items ) {
+		checkList.replaceChildren();
+		var sensitive = [];
+		items.forEach( function ( it ) {
+			var li = document.createElement( 'li' );
+			li.className = 'migrator-check migrator-check--' + ( 'sensitive' === it.kind ? 'error' : 'warn' );
+			li.textContent = it.message;
+			checkList.appendChild( li );
+			if ( 'sensitive' === it.kind ) {
+				sensitive.push( it.path );
+			}
+		} );
+		excludeBtn.hidden = ! sensitive.length;
+		pending = { opts: opts, sensitive: sensitive };
+		check.hidden = false;
+		startBtn.disabled = false;
+	}
+
+	if ( excludeBtn && continueBtn ) {
+		excludeBtn.addEventListener( 'click', function () {
+			if ( pending ) {
+				startBtn.disabled = true;
+				runExport( pending.opts, pending.sensitive );
+				pending = null;
+			}
+		} );
+		continueBtn.addEventListener( 'click', function () {
+			if ( pending ) {
+				startBtn.disabled = true;
+				runExport( pending.opts, [] );
+				pending = null;
+			}
+		} );
+	}
+
+	startBtn.addEventListener( 'click', function () {
+		startBtn.disabled = true;
+		result.hidden = true;
+		resultMsg.classList.remove( 'is-error' );
+		var opts = exportOptions();
+		if ( ! check ) {
+			runExport( opts, [] );
+			return;
+		}
+		check.hidden = true;
+		status.textContent = i18n.scanning || 'Scanning...';
+		progress.hidden = false;
+		bar.value = 0;
+		post( 'migrator_export_check', opts ).then( function ( res ) {
+			var items = res && res.success && res.data ? res.data.items || [] : [];
+			if ( items.length ) {
+				progress.hidden = true;
+				showCheck( opts, items );
+			} else {
+				runExport( opts, [] );
+			}
+		} ).catch( function () {
+			runExport( opts, [] );
 		} );
 	} );
 
@@ -205,6 +322,11 @@
 			dl.className = 'button button-small';
 			dl.href = bk.downloadUrl;
 			dl.textContent = i18n.download || 'Download';
+			var tar = document.createElement( 'a' );
+			tar.className = 'button button-small';
+			tar.href = bk.tarUrl;
+			tar.textContent = i18n.downloadTar || 'Download .tar.gz';
+			tar.title = i18n.downloadTarHint || 'A standard archive that opens without Migrator. To restore with Migrator, use Download.';
 			var rs = document.createElement( 'button' );
 			rs.type = 'button';
 			rs.className = 'button button-small';
@@ -221,6 +343,7 @@
 			insp.textContent = ( i18n.inspect || 'Details' );
 			insp.addEventListener( 'click', function () { inspectStored( bk.file, row, insp ); } );
 			actions.appendChild( dl );
+			actions.appendChild( tar );
 			actions.appendChild( rs );
 			actions.appendChild( insp );
 			actions.appendChild( del );
@@ -243,10 +366,13 @@
 		var label = btn.textContent;
 		btn.disabled = true;
 		btn.textContent = i18n.restoring || 'Restoring…';
-		post( 'migrator_restore_backup', { file: file, import_files: '1' } ).then( function ( res ) {
+		var fields = migratorRestoreFields();
+		fields.file = file;
+		post( 'migrator_restore_backup', fields ).then( function ( res ) {
 			btn.disabled = false;
 			btn.textContent = label;
-			window.alert( res && res.success ? ( i18n.restoreDone || 'Restore complete.' ) : ( ( res && res.data && res.data.message ) || i18n.restoreFailed || 'Restore failed.' ) );
+			var done = ( i18n.restoreDone || 'Restore complete.' ) + ( res && res.success && res.data && res.data.warnings && res.data.warnings.length ? ' ' + res.data.warnings.join( ' ' ) : '' );
+			window.alert( res && res.success ? done : ( ( res && res.data && res.data.message ) || i18n.restoreFailed || 'Restore failed.' ) );
 		} ).catch( function () {
 			btn.disabled = false;
 			btn.textContent = label;
@@ -322,18 +448,15 @@
 	}
 
 	var nameEl = document.getElementById( 'migrator-file-name' );
-	var filesCb = document.getElementById( 'migrator-import-files' );
 	var progress = document.getElementById( 'migrator-import-progress' );
 	var bar = progress.querySelector( '.migrator-progress__bar' );
-	var fill = document.getElementById( 'migrator-import-fill' );
 	var status = document.getElementById( 'migrator-import-status' );
 	var result = document.getElementById( 'migrator-import-result' );
 	var resultMsg = document.getElementById( 'migrator-import-result-msg' );
 	var chosen = null;
 
 	function setProgress( percent, message ) {
-		fill.style.width = percent + '%';
-		bar.setAttribute( 'aria-valuenow', String( Math.round( percent ) ) );
+		bar.value = percent;
 		status.textContent = message;
 	}
 
@@ -414,7 +537,10 @@
 		body.set( 'action', 'migrator_import_run' );
 		body.set( 'nonce', data.nonce );
 		body.set( 'upload_id', id );
-		body.set( 'import_files', filesCb && filesCb.checked ? '1' : '' );
+		var fields = migratorRestoreFields();
+		Object.keys( fields ).forEach( function ( k ) {
+			body.set( k, fields[ k ] );
+		} );
 
 		fetch( data.ajaxUrl, {
 			method: 'POST',
@@ -435,6 +561,9 @@
 				var d = res.data || {};
 				resultMsg.textContent = ( i18n.restoreDone || 'Restore complete.' ) +
 					' ' + ( d.statements || 0 ) + ' statements, ' + ( d.replaced || 0 ) + ' rows rewritten, ' + ( d.files || 0 ) + ' files.';
+				if ( d.warnings && d.warnings.length ) {
+					resultMsg.textContent += ' ' + d.warnings.join( ' ' );
+				}
 				startBtn.disabled = false;
 			} )
 			.catch( function () {
@@ -540,7 +669,7 @@
 					return;
 				}
 				var root = res.data;
-				treeEl.innerHTML = '';
+				treeEl.replaceChildren();
 				( root.children || [] ).forEach( function ( c ) {
 					treeEl.appendChild( buildNode( c, 0 ) );
 				} );
@@ -591,6 +720,7 @@
 				var verb = d.dryRun ? ( i18n.srWould || 'Would change' ) : ( i18n.srMade || 'Changed' );
 				var msg = verb + ' ' + d.changes + ' row(s) across ' + d.tables + ' table(s).';
 				if ( d.skipped && d.skipped.length ) { msg += ' ' + ( i18n.srSkipped || 'Skipped (no primary key):' ) + ' ' + d.skipped.join( ', ' ) + '.'; }
+				if ( d.warning ) { msg += ' ' + d.warning; }
 				result.textContent = msg;
 			} )
 			.catch( function () { runBtn.disabled = false; result.textContent = i18n.srFailed || 'Failed.'; } );

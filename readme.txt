@@ -1,20 +1,20 @@
 === Migrator - Site Migration and Backup ===
 Contributors: motylanogha
-Tags: backup, migration, clone, restore, wp-cli
+Tags: backup, migration, migrate, clone, restore
 Requires at least: 6.5
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 1.3.7
+Stable tag: 1.13.6
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Back up, clone and migrate your whole site to one file, then restore it here or on a new host. URLs and paths are fixed for you. Runs on your server.
+WordPress backup and migration in one file. Free scheduled backups, FTP off-site copies, safe URL rewrite and DB rollback. No account, no size cap.
 
 == Description ==
 
 Migrator packs your database and everything in `wp-content` into a single file you can download, keep as a backup, and restore, on the same site or on a brand-new install somewhere else. When you restore onto a different address, Migrator rewrites the old URLs and file paths to the new ones for you, so the site just works.
 
-Everything happens on your own server. There is no account to create, no file size sold back to you, and nothing is ever sent to a third-party service. Because it is fully open, you can read exactly what it does: the source lives at [github.com/wppoland/plogins-migrator](https://github.com/wppoland/plogins-migrator), which is also where to file a bug or request a feature.
+Everything happens on your own server. There is no account to create and no file size sold back to you, and nothing leaves your server unless you add an off-site destination you own or switch on Pull and Push.
 
 **How it works**
 
@@ -24,11 +24,23 @@ Everything happens on your own server. There is no account to create, no file si
 
 The address rewrite is **safe for serialized data**: Migrator walks the actual data structures rather than doing a blind text replace, so the byte-length counts PHP stores inside serialized options and meta stay correct and nothing breaks.
 
+**Scheduled backups and off-site copies**
+
+Back up every 2, 4 or 12 hours, daily or weekly, and keep as many copies as you choose. A second, database-only schedule can run more often than the full backup, with its own count of copies to keep, so a store can back up its orders every few hours and its files once a week. Each scheduled backup can also be copied off the server, to an FTP or FTPS server or to a local or mounted folder outside the web root. Older scheduled copies are deleted automatically, on the server and at the destination, once they fall outside your retention setting.
+
+Switch on "Back up the site before plugin, theme and WordPress updates" and Migrator takes a backup, with the same settings as your scheduled ones, right before WordPress replaces any files, for manual and automatic updates alike. Several updates within ten minutes share one backup. Tick "Email me when an automatic backup fails" to hear when a scheduled or before-update backup fails.
+
+To go back to an earlier release of a plugin from WordPress.org, click "Roll back" under it on the Plugins screen and pick the version. Migrator saves a full backup first and changes nothing if that backup fails.
+
+**Pull and push between live sites**
+
+Copy a whole site to another server over HTTP, with no archive to download or upload and no SSH or FTP. On the site you are copying, switch on Migrator > Pull and Push. On the destination, run `wp migrator pull https://your-old-site.example`: the first run prints a key, which you paste on the source's Pull and Push screen, then you run the same command again (a source without the OpenSSL extension takes a connection token instead). The files and the database travel in small pieces, an interrupted pull carries on where it stopped when you run it again, and the next run fetches only what changed. Addresses are rewritten while the database streams in, the database keeps its exact bytes so accented text survives, and the old host's own platform plugins and server-bound drop-ins are left behind. `wp migrator push` sends the destination's file changes back.
+
 **A few things worth knowing**
 
-Backups are written to a protected folder (`wp-content/migrator-backups`) that denies direct web access, and the in-browser download is served only to logged-in administrators through an authenticated handler, the files are never exposed at a guessable URL. Each item inside an archive carries a checksum, so a truncated or corrupted backup is caught before it is ever restored over a live site.
+Backups are written to `wp-content/migrator-backups`. On Apache and IIS that folder denies direct web access. nginx ignores those rules, so every backup file name also carries a random token and is never at a guessable URL. The in-browser download is served only to logged-in administrators through an authenticated handler. Each item inside an archive carries a checksum, and a finished archive ends with an end marker, so a truncated or corrupted backup is caught before it is restored over a live site.
 
-Restoring **overwrites** the destination database and files, that is the point of a restore, so it asks for confirmation and is limited to administrators. Migrator never overwrites its own plugin folder during a restore, so it cannot pull the rug out from under itself mid-import.
+Restoring **overwrites** the parts you choose (the database, plugins, themes, uploads, other `wp-content` files), that is the point of a restore. Untick the database to roll back a plugin or theme without losing the orders and posts made since the backup, or restore only the database and leave the files alone. A restore asks for confirmation and is limited to administrators. Migrator never overwrites its own plugin folder during a restore, so it cannot pull the rug out from under itself mid-import.
 
 For large sites where a browser request would time out, every job also runs from WP-CLI, which has no timeout:
 
@@ -40,38 +52,58 @@ For large sites where a browser request would time out, every job also runs from
 * One-click backup of your database and all of `wp-content` into a single archive
 * Restore to the same site, or migrate to a new host with automatic, serialization-safe URL and path rewriting
 * Choose what to leave out: media, themes, plugins, cache, spam comments, post revisions, transients, WooCommerce sessions or Action Scheduler tables
-* In-browser export with a progress bar and a direct download, resumable so large sites finish across multiple steps, plus drag-and-drop restore
-* WP-CLI `export` and `import` commands for sites too large for the browser
-* A safety snapshot of your database before every restore, rolled back automatically if anything fails
-* Per-item checksums so a corrupt archive is detected, not restored
+* Leave out files by name pattern (`*.log`, `*.zip`) and files over a size you choose, in the browser, on a schedule and with `wp migrator export --exclude-pattern --max-file-size`
+* In-browser export in short resumable steps with a progress bar and a direct download, plus drag-and-drop restore that uploads in 4 MB pieces
+* Scheduled backups every 2, 4 or 12 hours, daily or weekly, with a retention rule, plus an optional database-only schedule with its own interval and retention
+* Restore only what you need: the database, plugins, themes, uploads or other files, in the browser and with `wp migrator import --only`
+* A backup before every plugin, theme and WordPress update, and an email when an automatic backup fails
+* Roll back a WordPress.org plugin to an earlier release from the Plugins screen, after a full backup
+* Pull a live site to another server over HTTP with `wp migrator pull`: resumable, and the next run fetches only the changes
+* Push file changes back with `wp migrator push`, and run the low-level transfer commands through `wp migrator remote`
+* Off-site copies to an FTP or FTPS server, or to a local or mounted folder
+* Download any stored backup as a standard .tar.gz that opens without Migrator
+* WP-CLI `export`, `import` and `replace` commands for sites too large for the browser
+* A snapshot of your database before every restore. If the database import or the URL rewrite fails, the previous database is put back automatically. If a later step fails, such as extracting files, the site is left partly restored and the message gives the path of the previous database dump to restore by hand
+* Per-item checksums and an archive check before the database is touched, so a corrupt or unfinished archive is refused, not restored
 * Serialization-safe search and replace across the database, with a dry-run preview and a `wp migrator replace` command, to change a domain, URL or path safely
 * Inspect any stored backup before you restore it: source URL, WordPress and PHP versions, table count, plus pre-restore checks for table prefix, disk space and writability
-* Self-hosted: no account, no third-party service, nothing leaves your server
+* Move to an empty server with the standalone installer from Migrator > Deploy: upload installer.php next to a backup, open it with its access key, and it restores in short steps that pick up again after a timeout. It can reuse an existing wp-config.php, change the table prefix, set a new admin password, start with plugins switched off, and deletes itself when done
+* Restore or pull into a site with a different table prefix: tables and the prefixed user keys are renamed to this site's prefix
+* Safe mode restore: every plugin except Migrator stays off after the restore, and one click switches the previous ones back on
+* Set a new admin password as part of a restore
+* Warnings before a backup: files such as .env, private keys and SQL dumps inside wp-content, files over 100 MB, very long paths and file names that are not UTF-8. Cache folders, other backup plugins' folders, node_modules, .git and large log files are left out by default
+
+**Documentation and links**
+
+* **Documentation**: [plogins.com/plogins-migrator/docs/](https://plogins.com/plogins-migrator/docs/)
+* **Plugin page**: [plogins.com/plogins-migrator/](https://plogins.com/plogins-migrator/)
+* **Source code**: [github.com/wppoland/plogins-migrator](https://github.com/wppoland/plogins-migrator)
+* **Bug reports and feature requests**: [github.com/wppoland/plogins-migrator/issues](https://github.com/wppoland/plogins-migrator/issues)
 
 Reporting a security issue: email hello@wppoland.com, and under our [coordinated disclosure policy](https://wppoland.com/en/security-policy/) we confirm within two business days, assess within five, and patch a critical issue within seven days of confirming it.
 
 == How Migrator compares ==
 
-All six plugins named here back up and migrate WordPress. What separates them is what you get without paying, so the grid reads the free edition of each. Every entry was checked against vendor pricing pages and vendor documentation on 29 July 2026.
+All six plugins named here back up and migrate WordPress. What separates them is what you get without paying, so the grid reads the free edition of each. Every entry was checked against vendor pricing pages and vendor documentation on 29 July 2026; the All-in-One WP Migration and Duplicator columns were checked again on 27 October 2026.
 
 The columns, left to right: **Migrator**, **AIO** is All-in-One WP Migration, **Dupl** is Duplicator, **WPvivid**, **Updraft** is UpdraftPlus, **WPMigr** is WP Migrate. A cell reads **yes** if the free edition does it, **paid** if that vendor sells it in a paid tier or add-on, **no** if the vendor does not offer it at any price, **part** if only partly, and **?** if the vendor does not say. A row of **paid** is a paywall, not a missing feature; **no** is the one that means the thing does not exist.
 
                                Migrator   AIO   Dupl  WPvivid  Updraft  WPMigr
     --------------------------------------------------------------------------
     Full backup + migration         yes   yes    yes      yes      yes    part
-    No size cap, free tier          yes    no     no      yes      yes       ?
+    No size cap, free tier          yes    no    yes      yes      yes       ?
     Scheduled backups               yes  paid   paid      yes      yes      no
-    Cloud or FTP destination        yes  paid   paid      yes      yes      no
+    Cloud or FTP destination        yes  paid   part      yes      yes      no
     Incremental backups            paid  paid     no     paid     paid      no
-    Encrypted archives             paid   yes   paid     part     part       ?
-    Server to server transfer      paid  paid   paid      yes     paid    paid
+    Encrypted archives             paid   yes    yes     part     part       ?
+    Server to server transfer       yes  paid   paid      yes     paid    paid
     Multisite net. restore         paid  paid   paid     part     paid    paid
     Imports chosen tables          paid     ?     no     paid     paid    paid
-    Paid plan, from               EUR49   $69    $99      $49      $70     $49
+    Paid plan, from               EUR49   $69    $79      $49      $70     $49
 
-**Where Migrator is ahead in free.** Scheduled backups with a retention rule, an off-site copy over FTP/FTPS or to a folder outside the web root, no size limit beyond what your own server allows, and a database snapshot taken before every import and restored automatically if the restore fails. No other free tier here documents that rollback. Automation is not the paid tier here: a shop that wants a nightly backup landing somewhere other than the server it protects needs nothing beyond the free plugin.
+**Where Migrator is ahead in free.** Scheduled backups with a retention rule, an off-site copy over FTP/FTPS or to a folder outside the web root, no size limit beyond what your own server allows, and a database snapshot taken before every import and put back automatically if the database import fails. No other free tier here documents that rollback.
 
-**What PRO adds.** Cloud destinations (S3, R2, Backblaze, Wasabi, SFTP, WebDAV, Dropbox, Google Drive), incremental backups, encrypted archives, recovery points, server-to-server transfer, Table Sync, multisite restore, deploying to an empty server, resetting a staging site to a clean install, and a white-label mode that puts an agency's own name on the plugin. From 49 EUR per year.
+**What PRO adds.** Cloud destinations (S3-compatible storage set by its endpoint URL, SFTP, WebDAV), incremental backups, encrypted archives, recovery points, Table Sync, multisite restore, resetting a staging site to a clean install, and a white-label mode that puts an agency's own name on the plugin. From 49 EUR per year.
 
 = All-in-One WP Migration =
 
@@ -79,7 +111,7 @@ Exports to a single `.wpress` file, and its AES-256 password-protected export is
 
 = Duplicator =
 
-Builds a package plus an installer. The vendor publishes a 4 GB ceiling for the free edition, and 500 MB on the DupArchive engine. Scheduling, recovery points and importing start at $99/yr.
+Builds a package plus an installer. The vendor's readme states that the free plugin makes backups of any size, encrypts archives with AES-256 and a password, and stores backups locally or on its own Duplicator Cloud. Scheduling, other cloud destinations, recovery points, multisite and server-to-server import are in the paid plans, from a $79 list price.
 
 = WPvivid =
 
@@ -93,26 +125,33 @@ Free scheduling from every 2 hours up to monthly, with Google Drive, Dropbox, S3
 
 Lite exports a ZIP and does not import at all. Moving files between live sites, and push and pull, are paid, $49 to $219 for the first year. No tier offers a cloud or FTP destination.
 
-Competitor prices are in USD, Migrator PRO is priced in EUR, and no conversion is implied. List prices and tier limits change without notice, so confirm on the vendor's own page before you buy. Migrator itself is free under GPLv2 with no account to create; PRO is 49 to 149 EUR per year.
+Competitor prices are in USD, Migrator PRO is priced in EUR, and no conversion is implied. List prices and tier limits change without notice, so confirm on the vendor's own page before you buy.
 
-== Plogins Migrator PRO ==
+== Migrator Pro ==
 
-The free edition backs up on a schedule and copies each backup off the server. **Plogins Migrator PRO** is for putting those copies further away, keeping more of them, and getting back faster:
+Migrator Pro is a separate paid plugin that extends Migrator.
 
-* **Cloud destinations** - S3, R2, Backblaze B2, Wasabi, SFTP, WebDAV, Dropbox and Google Drive, on top of the FTP and folder destinations the free edition ships
-* **Incremental backups** - store only the files that changed between fulls, with retention that keeps whole chains so a base is never orphaned
-* **Recovery points** - one-click rollback to a known-good backup
-* **Encrypted backups** - password-protected archives, decrypted on restore
-* **Server-to-server transfer** - move a site between servers with no manual download
-* **Table sync** - import chosen database tables from a backup into a live site and leave the rest alone
-* **Email notifications and activity log** - a silent failure never slips by
-* **Multisite, network to network** - back up and migrate a whole network with correct URL rewriting; pulling a single subsite out is a WP-CLI job
-* **Reset a site to a clean install** - take a staging site back to fresh WordPress without reinstalling: a safety backup first, then the tables dropped, a clean install, and the address, title and administrator password put back. Single sites only, not networks
-* **White label** - replace the menu name with your own, point the upgrade link elsewhere and hide the purchase prompt, so a client sees the tool under your brand
+Included in Migrator:
 
-Everything in the free edition stays free and open. Plogins Migrator PRO starts at 49 EUR per year, billed in EUR.
+* Single-file backup
+* In-place restore
+* Move to a new host
+* Exclusions
+* Deploy to an empty server
 
-Compare editions and pricing: [plogins.com/plogins-migrator-pro/pricing/](https://plogins.com/plogins-migrator-pro/pricing/)
+Migrator Pro adds:
+
+* Incremental backups
+* Recovery points
+* Cloud destinations
+* Server-to-server transfer from wp-admin
+* Table sync
+
+The free edition is not a trial and its features stay available without a time limit.
+
+* **Migrator Pro** - [plogins.com/plogins-migrator-pro/](https://plogins.com/plogins-migrator-pro/)
+* **Compare editions and pricing** - [plogins.com/plogins-migrator-pro/pricing/](https://plogins.com/plogins-migrator-pro/pricing/)
+* **PRO documentation** - [plogins.com/plogins-migrator-pro/docs/](https://plogins.com/plogins-migrator-pro/docs/)
 
 == Installation ==
 
@@ -122,34 +161,65 @@ Compare editions and pricing: [plogins.com/plogins-migrator-pro/pricing/](https:
 
 == Frequently Asked Questions ==
 
-= Documentation and links =
-
-* **Documentation** - [plogins.com/plogins-migrator/docs/](https://plogins.com/plogins-migrator/docs/)
-* **Plugin page** - [plogins.com/plogins-migrator/](https://plogins.com/plogins-migrator/)
-* **Source code** - [github.com/wppoland/plogins-migrator](https://github.com/wppoland/plogins-migrator)
-* **Bug reports and feature requests** - [github.com/wppoland/plogins-migrator/issues](https://github.com/wppoland/plogins-migrator/issues)
-
-
 = Does restoring delete what is already on the destination? =
 
-Yes. A restore replaces the destination's database and files with the contents of the archive, that is what restoring a backup means. It is limited to administrators and asks for confirmation first. Always keep a separate backup of anything on the destination you want to keep.
+Yes for the parts you restore. A restore replaces the destination's database and files with the contents of the archive, that is what restoring a backup means. Untick a part (the database, plugins, themes, uploads or other files) to keep this site's copy of it. It is limited to administrators and asks for confirmation first. Always keep a separate backup of anything on the destination you want to keep.
 
 = Will my links break when I move to a new domain? =
 
 No. When you restore onto a different address, Migrator rewrites the old site URL and file paths to the new ones, including inside serialized data, so internal links and settings keep working.
 
-= My site is large and the browser export stops. What do I do? =
+= How large a site can I move? =
 
-Use WP-CLI, which has no request time limit: `wp migrator export` to build the archive and `wp migrator import <file>` to restore it.
+Migrator sets no size limit. A browser export runs in short steps, so PHP time limits do not stop it, and uploads go in 4 MB pieces, so your host's upload limit does not apply. A browser restore runs as one long request, and some hosts or proxies (Cloudflare, nginx) cut those off. For a big site, restore with `wp migrator import <file>`, which has no time limit.
+
+= My host times out or shows a 502 during a restore. What now? =
+
+The restore may still be running on the server. Wait a few minutes, then check the site. To avoid it, restore over WP-CLI. If a restore stops after the database was replaced, the error message gives the path of the database dump taken before the restore, so you can put the old database back.
+
+= What happens if a restore fails? =
+
+The archive is checked before the database is touched, so an unfinished or corrupt archive is refused with the site left as it was. If the database import or the URL rewrite fails, the previous database is restored automatically. If a later step fails (for example, the disk fills while files are extracted), the site is left part restored, and the message says what state it is in and where the previous database dump is, so you can restore it by hand.
+
+= Do I need WordPress installed on the new host? =
+
+No. Download the installer from Migrator > Deploy, upload installer.php and a backup to the empty folder, and open installer.php in the browser with the access key shown on the Deploy screen. You can also install WordPress and Migrator there first and restore the archive; a different table prefix is renamed to the new site's prefix during the restore.
+
+= Does it back up WordPress core and wp-config.php? =
+
+No. An archive holds the database and everything in `wp-content`. WordPress core comes from the fresh install, and wp-config.php stays the destination's own, so its database credentials are never overwritten.
+
+= Can I import a .wpress file from All-in-One WP Migration, or a Duplicator package? =
+
+Not yet. Restore it with the plugin that made it, then create a Migrator backup to use from then on.
+
+= Can I open a .migrator file without the plugin? =
+
+It is Migrator's own streaming format, not a ZIP. For a copy that opens anywhere, use Download .tar.gz in the backups list: the same database dump and `wp-content` files as a standard archive that `tar -xzf`, 7-Zip or your computer's archive tool opens without Migrator. To restore with Migrator, use the .migrator file.
 
 = Does it send my data anywhere? =
 
-No. Migrator runs entirely on your own server. It creates no account and contacts no external service. Your backups stay in `wp-content/migrator-backups` until you download or delete them.
+Only where you tell it to. Migrator creates no account and calls no service of ours. Backups stay in `wp-content/migrator-backups` unless you add an off-site destination (an FTP or FTPS server, or a folder outside the web root), and then a copy goes there. Scheduled backups older than your retention setting are deleted automatically.
+
+If you switch on Pull and Push, a site holding your connection token or an enrolled key can download this site's files and database, user password hashes included. It is off by default, nothing is answered without that credential, and you can switch it off again when the move is done.
+
+= How do I copy a live site to another server without downloading a backup? =
+
+Install Migrator on both sites. On the old one, switch on Migrator > Pull and Push. On the new one, run `wp migrator pull https://old-site.example` with WP-CLI. The first run prints a key: paste it on the old site's Pull and Push screen and run the command again. A server without the OpenSSL extension cannot check keys, so there you set a connection token and add `--secret=<token>`. The new site keeps its own WordPress core, wp-config.php and table prefix (on a single site, a source with another prefix has its tables and prefixed user keys moved to this site's prefix; a multisite needs matching prefixes), its database is dumped before it is replaced and put back if the import fails, and Migrator's own folder is never overwritten. Running the same command again fetches only what changed.
+
+To bring over only new uploads, for example at the switch-over after plugins and themes were updated on the new site, run `wp migrator pull https://old-site.example --skip-database --only=uploads`. `--only` takes any of uploads, plugins, themes, mu-plugins and languages, comma separated, and `--exclude=uploads/cache` leaves a path out. Files outside the chosen folders are neither overwritten nor removed.
+
+= Can I send changes back to the original site? =
+
+Files, yes: `wp migrator push https://old-site.example` sends what changed since the pull. The old site must grant push access to your key on its Pull and Push screen, and its server needs a writable folder beside the web root on the same disk, where the upload is staged before it is swapped in. The database is pushed only to hosts that serve the transfer API on a standalone route; `wp migrator remote db-push --help` explains it. While a push applies its changes the old site shows a maintenance page; if the push stops part way, run it again to finish.
 
 = Where are my backups stored? =
 
-In `wp-content/migrator-backups`, a folder protected from direct web access. Removing the plugin deletes that folder and its contents.
+In `wp-content/migrator-backups`. On Apache and IIS the folder denies direct web access; on nginx, which ignores those rules, each file name carries a random token so it cannot be guessed. Removing the plugin deletes that folder and its contents. Copies on an off-site destination stay there.
 
+= Does it work with WooCommerce? =
+
+Yes. Orders (including HPOS tables), products and settings move with the database. You can leave out WooCommerce sessions and Action Scheduler tables to make the archive smaller.
 
 = Does this plugin work on WordPress Multisite? =
 
@@ -157,16 +227,15 @@ It runs on Multisite: network activate it or activate it on individual sites, an
 
 = How does Migrator compare to Duplicator and All-in-One WP Migration? =
 
-All three back up, clone and migrate WordPress, and all three run on your own server. The differences worth knowing, comparing the free editions:
+Comparing free editions:
 
-* **Size limits**: Migrator's free edition has no artificial size limit. All-in-One WP Migration limits imports in its free version and sells a paid Unlimited extension to remove that cap. Duplicator's free edition has no advertised size cap either.
-* **Serialization-safe URL rewriting**: all three do it.
-* **Exclusions and stored-backup management**: free in Migrator and in Duplicator; part of the paid tier for All-in-One WP Migration.
-* **Scheduling, incremental backups, cloud storage and multisite**: paid in all three (Migrator PRO, Duplicator Pro, paid All-in-One WP Migration extensions).
-* **WP-CLI**: Migrator ships `wp migrator export`, `import` and `replace` in the free version.
-* **Licensing**: Migrator is GPLv2 and fully open source, including PRO.
+* **Size**: Migrator sets no cap. All-in-One WP Migration is bounded by your host's PHP upload limits, and lifting them is a paid extension. Duplicator publishes 4 GB (500 MB on DupArchive).
+* **Scheduling and off-site copies**: free in Migrator (every 2 hours up to weekly, a separate database schedule, FTP/FTPS or a folder). Paid in both others.
+* **WP-CLI**: `wp migrator export`, `import` and `replace` are in the free plugin.
+* **Rollback**: Migrator snapshots the database before every import and puts it back if the database import fails.
+* **Encryption**: All-in-One WP Migration encrypts exports in its free plugin. Migrator keeps encryption in PRO.
 
-Competitor details as of July 2026; check the vendors' own sites for their current features and pricing.
+See the grid above for all five competitors. Vendor details as of July 2026.
 
 == Screenshots ==
 
@@ -178,6 +247,152 @@ Competitor details as of July 2026; check the vendors' own sites for their curre
 Plogins Migrator is fully translatable and ships the `plogins-migrator.pot` template. Translations are delivered by WordPress.org language packs from translate.wordpress.org, which is where Polish, German and Spanish are being contributed; the package itself carries no compiled translation files.
 
 == Changelog ==
+
+= 1.13.6 =
+* Removed an unused field from the PRO notice config that still carried old release wording.
+
+= 1.13.5 =
+* PRO notice on the settings screen: plainer wording and plain quotes in the feature cards.
+
+= 1.13.4 =
+* The PRO notice on the settings screen describes each PRO feature the way the PRO plugin ships it.
+* Readme description shortened to stay within the WordPress.org length limit.
+
+= 1.13.3 =
+* Readme: the PRO cloud destinations are named as the code has them (S3-compatible storage set by its endpoint URL, SFTP, WebDAV). No code change.
+
+= 1.13.2 =
+* Tested with WordPress 7.2.
+* The plugin rollback screen no longer logs a PHP deprecation notice for its missing page title.
+
+= 1.13.1 =
+* Plugins list shows shortcuts to the settings screens.
+
+= 1.13.0 =
+* New: `wp migrator pull` works into a single site with another table prefix. The pulled database goes through the same importer as a restore: tables and the prefixed user keys move to this site's prefix, then the old addresses are rewritten. A multisite still needs matching prefixes.
+* Fix: a restore or pull now also rewrites old addresses stored with JSON-escaped slashes, as in block attributes. The standalone installer does the same.
+* New: the Deploy screen has a hook for add-ons to add their own card.
+
+= 1.12.2 =
+* Uninstall no longer loads a WordPress core file itself; WordPress has already loaded it when it runs the uninstall.
+
+= 1.12.1 =
+* Readme: the editions list names Deploy to an empty server under the free plugin.
+
+= 1.12.0 =
+* New: the Deploy screen and the standalone installer are now in the free plugin. The installer works in short steps and resumes after a timeout or a reload, needs an access key, runs in one browser at a time, can reuse an existing wp-config.php, change the table prefix, set a new admin password, start with plugins off, and deletes itself and the backup when it finishes.
+* New: a restore into a site with a different table prefix renames the tables and the prefixed user keys instead of stopping.
+* New: safe mode restore leaves every plugin except Migrator off, with a notice that switches the previous ones back on.
+* New: an optional new admin password at restore (wp-admin, or `wp migrator import --admin-user=<login>` with the password from a prompt or the MIGRATOR_ADMIN_PASSWORD variable).
+* New: before a backup, Migrator lists sensitive files (.env, keys, SQL dumps), files over 100 MB, long paths and non UTF-8 names, and can leave the sensitive files out.
+* Changed: cache folders, other backup plugins' folders, node_modules, .git and log files over 10 MB are left out of backups by default (filter `migrator/default_excludes` to bring them back).
+
+= 1.11.7 =
+* The backup and restore progress bars now use the browser's native progress element. They look the same as before.
+
+= 1.11.6 =
+* Added: `wp migrator pull` takes `--only` (uploads, plugins, themes, mu-plugins, languages) and `--exclude` (paths under wp-content). With `--skip-database --only=uploads` only new uploads come over, and plugins and themes updated on this site keep their versions.
+
+= 1.11.5 =
+* Fixed: the Pull and Push keys table showed a long dash when a key had no added date; it now shows a plain hyphen, and the bundled server carries no long dashes.
+
+= 1.11.4 =
+* Fixed: two files of the Pull and Push server did not refuse a direct request. The shared one now runs only inside WordPress, and the standalone transfer route answers "not configured" before doing anything else unless the host set it up.
+
+= 1.11.3 =
+* Fixed: the Pull and Push access screen and its messages could not be translated. Their strings sat in a folder translate.wordpress.org does not read, so they never reached the translators; they now do, and translated sites will show them in their language once the translations land.
+
+= 1.11.2 =
+* Added: on a LiteSpeed server, the email about a scheduled backup that never finished now includes LiteSpeed's documented wp-cron rule. LiteSpeed stops PHP as soon as the request that started it disconnects, which WordPress's own cron request does at once; the email gives the .htaccess lines that exempt wp-cron.php.
+
+= 1.11.1 =
+* Fixed: a database read that failed during a backup (a query timeout, a lock wait) was taken as the end of the table, so the backup could restore that table empty. The backup now stops with the error instead.
+* Fixed: a folder deleted or unreadable during a backup (a cache being purged), or a table deleted during it, no longer ends the backup; it is skipped.
+* Fixed: when a restore fails and Migrator names the file holding the previous database, that file is now kept until you delete it. Before, the daily workspace cleanup removed it after a day.
+* Fixed: restoring a backup onto a different address (a staging copy, a clone) kept the source's backup schedule and off-site storage, so the copy uploaded into the source's folder and its retention could delete the source's backups. The copy now keeps its own settings. Its own scheduled backups keep running too. Restores onto the same address are unchanged.
+* Fixed: links stored URL-encoded (page builders such as WPBakery) are now rewritten to the new address.
+* Fixed: a scheduled backup the server killed (time or memory limit) is now reported by email on the next run, when failure emails are on.
+
+= 1.11.0 =
+* Changed: on a site that sets DISALLOW_FILE_MODS, a restore from wp-admin brings back only the database and uploads. Plugins, themes and other code files are left as they are, the same lock WordPress applies to installing and updating them, and the restore screen says so. WP-CLI restores everything as before.
+
+= 1.10.0 =
+* Added: "Roll back" on the Plugins screen for plugins from WordPress.org. Pick an earlier release and Migrator saves a full backup of the site, then installs that release and reactivates the plugin if it was active. If the backup fails, the plugin is not changed. Plugins only, not themes.
+
+= 1.9.1 =
+* Fixed: a backup before updates that failed or was stopped part way no longer counts as taken. An update retried within 10 minutes used to go ahead with no backup; now it takes one again.
+* Fixed: a backup keeps running when the browser gives up waiting, for example on a proxy timeout.
+
+= 1.9.0 =
+* Added: Download .tar.gz in the backups list. Any stored backup comes out as a standard archive (database.sql, the manifest and `wp-content`) that opens with tar, 7-Zip or a desktop archive tool, no Migrator needed.
+
+= 1.8.0 =
+* Added: choose what a restore brings back: the database, plugins, themes, uploads or other `wp-content` files, for an uploaded archive and for a backup stored on the site. A files-only restore leaves the database untouched. On the command line: `wp migrator import <file> --only=plugins,themes`.
+* Added: scheduled backups every 2, 4 or 12 hours, alongside daily and weekly.
+* Added: an optional database-only schedule with its own interval and its own number of copies to keep, so frequent database backups never push out the full ones.
+
+= 1.7.0 =
+* Added: an optional backup right before plugin, theme and WordPress core updates, manual or automatic. Turn it on under Migrator > Scheduled Backups.
+* Added: an optional email when a scheduled or before-update backup fails, sent to the site admin email or an address you choose.
+* Added: leave out files by name pattern (for example `*.log, *.zip`) and files larger than a size you set, on the export screen, in scheduled backups and in `wp migrator export` (`--exclude-pattern`, `--max-file-size`).
+
+= 1.6.6 =
+* Fixed: deleting the plugin keeps the progress tables of an unfinished pull while another plugin that runs pulls is still installed, so that plugin can finish it.
+
+= 1.6.5 =
+* Fixed: uninstalling now removes the working tables left by an interrupted pull or push, and keeps the old schedule settings while another installed plugin still reads them.
+
+= 1.6.4 =
+* Changed: links point at the current plogins.com address.
+
+= 1.6.3 =
+* The Upgrade to PRO links open the pricing page in the admin's language where plogins.com has one, and tell plogins.com which plugin the visit came from (utm_source, utm_medium and utm_campaign in the link). Nothing is sent from your site.
+* Readme: the PRO section lists what the free plugin includes and what the paid edition adds as two lists, which WordPress.org can display (it does not display tables).
+
+= 1.6.2 =
+* Readme only: a PRO section with links to the paid edition.
+
+= 1.6.1 =
+* Readme only: the comparison with Duplicator now matches what the vendor states today: encrypted archives, backups of any size and its own Duplicator Cloud are in its free plugin, and its paid plans start at a $79 list price.
+
+= 1.6.0 =
+* Changed: a backup from wp-admin now exports the database in steps, a slice of rows per request, so a large database no longer runs into a 504 Gateway Timeout on shared hosting. An interrupted step resumes where the last one stopped, and the progress bar moves while the database is exported.
+* Added: the `migrator_step_seconds` filter sets how long one export step may work, for hosts whose proxy cuts requests short.
+
+= 1.5.1 =
+* Fixed: the PRO card on the settings screen no longer presents moving a site between servers as PRO-only; the free plugin does it with `wp migrator pull`, PRO adds the wp-admin screen.
+
+= 1.5.0 =
+* Added: Pull and Push. Copy a live site to another server over HTTP with `wp migrator pull`, resume an interrupted pull, fetch only the changes on the next run, and send file changes back with `wp migrator push`. Off until you switch it on.
+* Added: `wp migrator remote` runs the low-level transfer commands, such as keygen, files-stats or db-push.
+* Added: a pull checks the disk space it needs before it starts, leaves the old host's platform plugins and server-bound drop-ins (object cache, page cache, database driver) behind, and keeps the database password out of the process list.
+* Changed: server-to-server transfer is now part of the free edition.
+
+
+= 1.4.0 =
+* Fixed: backups no longer alter `%` characters in the database. In 1.3.8, permalink structures, text such as "50%" and serialized values containing `%` were damaged on restore.
+* Fixed: scheduled backups, retention, and the FTP and folder copies now run in the free edition. They were not wired up from 1.3.0 to 1.3.8.
+* Fixed: database dumps are charset-safe on latin1 and utf8mb3 databases.
+* Fixed: collations from MySQL 8 and MariaDB 11 sources are normalised.
+* Fixed: a file that changes during a backup no longer corrupts the archive, and the archive is verified before a restore touches the database.
+* Fixed: off-site retention deletes only this site's backups.
+* Fixed: home and siteurl are correct after a restore of WordPress installed in a subdirectory.
+* Fixed: JSON values are preserved during the URL rewrite.
+* Fixed: the object cache is flushed after every kind of restore.
+* Fixed: unreadable files are skipped.
+* Fixed: interrupted scheduled backups are now visible.
+* Fixed: downloading a large archive no longer runs out of memory.
+* Fixed: the Download buttons in the stored backups list no longer return an error.
+* Changed: wp-content/debug.log is left out of backups, and an uploads folder outside wp-content is reported before export.
+* Fixed: import error messages are readable and translatable.
+* Fixed: `wp migrator import` reports errors cleanly.
+* Fixed: the encryption password is passed to Migrator PRO intact.
+* Changed: on Multisite, Migrator is limited to super admins.
+* Changed: uninstalling removes all of Migrator's settings and its scheduled event.
+* Readme: corrected the rollback, nginx and off-site wording and the competitor comparison, and added FAQ entries.
+
+= 1.3.8 =
+* The sidebar upgrade promo now follows the same dismissal as the banner. Dismissing the banner used to leave a full-height advert on the settings screen for good, which is not what the WordPress.org guideline on upgrade prompts means by used with moderation.
 
 = 1.3.7 =
 * Fixed: a restore only found out that an archive had been cut short part way through reading it, by which time the database had already been replaced. An archive is now checked for the end marker a finished backup carries before the restore touches anything, so an unfinished one is refused with the site left as it was.
@@ -273,7 +488,7 @@ Plogins Migrator is fully translatable and ships the `plogins-migrator.pot` temp
 
 = 1.2.0 =
 * New: standalone serialization-safe search and replace (admin tool + dry run + `wp migrator replace`) to change a domain, URL or path without corrupting serialized data.
-* New: inspect a stored backup before restoring - shows the source URL, WordPress and PHP versions and table count, and runs pre-restore checks (table prefix, disk space, writable files).
+* New: inspect a stored backup before restoring: it shows the source URL, WordPress and PHP versions and table count, and runs pre-restore checks (table prefix, disk space, writable files).
 
 = 1.1.1 =
 * Added a Free vs PRO overview to the readme.
@@ -319,5 +534,35 @@ Plogins Migrator is fully translatable and ships the `plogins-migrator.pot` temp
 
 == Upgrade Notice ==
 
-= 1.3.4 =
-Fixes a restore that could finish silently truncated on a full disk, and a rollback failure that reported itself as a successful rollback. Update before your next restore.
+= 1.13.0 =
+Pull into a site with another table prefix, and old addresses in block attributes are rewritten on restore.
+
+= 1.12.0 =
+Standalone installer in the free plugin, restore across table prefixes, safe mode and backup warnings.
+
+= 1.11.5 =
+Plain hyphen in the Pull and Push keys table.
+
+= 1.11.4 =
+Pull and Push files refuse direct requests.
+
+= 1.11.3 =
+The Pull and Push access screen can now be translated.
+
+= 1.11.2 =
+LiteSpeed servers: the failed-backup email now includes the .htaccess lines that let scheduled backups finish.
+
+= 1.11.1 =
+Backup and restore fixes: failed table reads stop the backup, clones keep their own schedule and off-site storage, URL-encoded links are rewritten.
+
+= 1.11.0 =
+Sites that set DISALLOW_FILE_MODS: restores from wp-admin now skip plugins, themes and other code files. Use WP-CLI to restore those.
+
+= 1.10.0 =
+Adds "Roll back" on the Plugins screen: reinstall an earlier WordPress.org release of a plugin, after a full backup.
+
+= 1.5.0 =
+Adds Pull and Push: copy a live site to another server over HTTP, with resume and changes-only updates. Off until you switch it on.
+
+= 1.4.0 =
+Recommended for everyone. Backups made with 1.3.x may contain damaged percent signs and non-ASCII text. After updating, make a fresh backup.

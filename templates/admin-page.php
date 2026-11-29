@@ -100,6 +100,16 @@ defined('ABSPATH') || exit;
 				</div>
 				<p class="migrator-explorer__hint"><?php esc_html_e('Browse your wp-content folder by size and tick anything you do not need in the backup, for example a large cache, logs, or another plugin\'s stored data.', 'plogins-migrator'); ?></p>
 				<div class="migrator-tree" id="migrator-tree" role="tree" hidden></div>
+				<p class="migrator-field">
+					<label for="migrator-exclude-patterns"><?php esc_html_e('Leave out files named like', 'plogins-migrator'); ?></label>
+					<input type="text" id="migrator-exclude-patterns" class="regular-text code" placeholder="*.log, *.zip, *.mp4">
+					<span class="migrator-hint"><?php esc_html_e('Comma separated. * matches any characters, so *.log leaves out every log file in any folder.', 'plogins-migrator'); ?></span>
+				</p>
+				<p class="migrator-field">
+					<label for="migrator-max-file-mb"><?php esc_html_e('Leave out files larger than (MB)', 'plogins-migrator'); ?></label>
+					<input type="number" id="migrator-max-file-mb" min="0" step="1" class="small-text" placeholder="0">
+					<span class="migrator-hint"><?php esc_html_e('0 or empty keeps files of any size.', 'plogins-migrator'); ?></span>
+				</p>
 			</details>
 
 			<fieldset class="migrator-compress">
@@ -126,17 +136,20 @@ defined('ABSPATH') || exit;
 				<?php esc_html_e('Create backup', 'plogins-migrator'); ?>
 			</button>
 
+			<div class="migrator-export-check" id="migrator-export-check" hidden>
+				<p class="migrator-export-check__lead"><?php esc_html_e('Check these files before the backup is made. Nothing is left out unless you choose to.', 'plogins-migrator'); ?></p>
+				<ul class="migrator-inspect__checks" id="migrator-export-check-list"></ul>
+				<button type="button" class="button button-primary" id="migrator-export-exclude-sensitive" hidden><?php esc_html_e('Leave the sensitive files out and back up', 'plogins-migrator'); ?></button>
+				<button type="button" class="button" id="migrator-export-continue"><?php esc_html_e('Back up anyway', 'plogins-migrator'); ?></button>
+			</div>
+
 			<div class="migrator-progress" id="migrator-export-progress" hidden>
-				<div
+				<progress
 					class="migrator-progress__bar"
-					role="progressbar"
-					aria-valuemin="0"
-					aria-valuemax="100"
-					aria-valuenow="0"
+					max="100"
+					value="0"
 					aria-label="<?php esc_attr_e('Backup progress', 'plogins-migrator'); ?>"
-				>
-					<span class="migrator-progress__fill" id="migrator-export-fill"></span>
-				</div>
+				></progress>
 				<p class="migrator-progress__status" id="migrator-export-status" aria-live="polite"></p>
 			</div>
 
@@ -162,7 +175,7 @@ defined('ABSPATH') || exit;
 				<?php esc_html_e('Restore a backup', 'plogins-migrator'); ?>
 			</h2>
 			<p class="migrator-card__desc">
-				<?php esc_html_e('Drop a Migrator archive here to restore it. This overwrites the current database (and files) with the archive, keep a backup of anything you want to keep.', 'plogins-migrator'); ?>
+				<?php esc_html_e('Drop a Migrator archive here to restore it. This overwrites the parts you choose below with the copy in the archive, keep a backup of anything you want to keep.', 'plogins-migrator'); ?>
 			</p>
 
 			<div class="migrator-drop" id="migrator-drop">
@@ -172,20 +185,56 @@ defined('ABSPATH') || exit;
 					<input type="file" id="migrator-file" accept=".migrator,.gz" class="migrator-drop__input">
 				</label>
 				<p class="migrator-drop__name" id="migrator-file-name" aria-live="polite"></p>
-				<label class="migrator-drop__opt">
-					<input type="checkbox" id="migrator-import-files" checked>
-					<?php esc_html_e('Also restore files (wp-content)', 'plogins-migrator'); ?>
-				</label>
 			</div>
+
+			<fieldset class="migrator-restore-parts" id="migrator-restore-parts">
+				<legend><?php esc_html_e('What to restore', 'plogins-migrator'); ?></legend>
+				<?php
+				$migrator_parts = [
+					'database' => __('Database', 'plogins-migrator'),
+					'plugins'  => __('Plugins', 'plogins-migrator'),
+					'themes'   => __('Themes', 'plogins-migrator'),
+					'uploads'  => __('Uploads (media library)', 'plogins-migrator'),
+					'other'    => __('Other wp-content files', 'plogins-migrator'),
+				];
+				$migrator_locked = \Migrator\Engine\Import\Importer::lockedComponents();
+				foreach ($migrator_parts as $migrator_part => $migrator_part_label) :
+					$migrator_is_locked = in_array($migrator_part, $migrator_locked, true);
+					?>
+					<label class="migrator-drop__opt">
+						<input type="checkbox" name="migrator_restore_part" value="<?php echo esc_attr($migrator_part); ?>" <?php echo $migrator_is_locked ? 'disabled' : 'checked'; ?>>
+						<?php echo esc_html($migrator_part_label); ?>
+					</label>
+				<?php endforeach; ?>
+				<?php if ([] !== $migrator_locked) : ?>
+					<p class="migrator-card__desc"><?php esc_html_e('This site sets DISALLOW_FILE_MODS, which stops wp-admin from changing plugins, themes and other code files, so only the database and uploads can be restored here. To restore code files, run the restore with WP-CLI.', 'plogins-migrator'); ?></p>
+				<?php endif; ?>
+				<p class="migrator-card__desc"><?php esc_html_e('Applies to the upload above and to the stored backups below. Untick the database to roll back files without losing orders or posts made since the backup.', 'plogins-migrator'); ?></p>
+			</fieldset>
+
+			<fieldset class="migrator-restore-parts" id="migrator-restore-after">
+				<legend><?php esc_html_e('After the database is restored', 'plogins-migrator'); ?></legend>
+				<label class="migrator-drop__opt">
+					<input type="checkbox" id="migrator-safe-mode">
+					<?php esc_html_e('Safe mode: deactivate the restored plugins (Migrator stays active)', 'plogins-migrator'); ?>
+				</label>
+				<p class="migrator-field">
+					<label for="migrator-admin-user"><?php esc_html_e('Set a new password for (username or email)', 'plogins-migrator'); ?></label>
+					<input type="text" id="migrator-admin-user" class="regular-text" autocomplete="off" value="<?php echo esc_attr(wp_get_current_user()->user_login); ?>">
+				</p>
+				<p class="migrator-field">
+					<label for="migrator-admin-password"><?php esc_html_e('New password', 'plogins-migrator'); ?></label>
+					<input type="password" id="migrator-admin-password" class="regular-text" autocomplete="new-password">
+					<span class="migrator-hint"><?php esc_html_e('Optional. Use it when you do not know the password stored in the backup. Leave it empty to keep the passwords from the backup.', 'plogins-migrator'); ?></span>
+				</p>
+			</fieldset>
 
 			<button type="button" class="button button-primary" id="migrator-import-start" disabled>
 				<?php esc_html_e('Restore backup', 'plogins-migrator'); ?>
 			</button>
 
 			<div class="migrator-progress" id="migrator-import-progress" hidden>
-				<div class="migrator-progress__bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="<?php esc_attr_e('Restore progress', 'plogins-migrator'); ?>">
-					<span class="migrator-progress__fill" id="migrator-import-fill"></span>
-				</div>
+				<progress class="migrator-progress__bar" max="100" value="0" aria-label="<?php esc_attr_e('Restore progress', 'plogins-migrator'); ?>"></progress>
 				<p class="migrator-progress__status" id="migrator-import-status" aria-live="polite"></p>
 			</div>
 

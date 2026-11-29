@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Migrator\Engine\Db;
 
+use Migrator\Engine\Pipeline\TimeBudget;
+
 defined('ABSPATH') || exit;
 
 // Migrator streams large backup archives (often gigabytes) in chunks. WP_Filesystem
@@ -120,22 +122,88 @@ final class Dumper
         return $out;
     }
 
+    /**
+     * Approximate row count per table of this site, from SHOW TABLE STATUS (no
+     * table scan). Only used to draw the progress bar.
+     *
+     * @return array<string, int>
+     */
+    public function rowEstimates(): array
+    {
+        $like = $this->db->esc_like($this->db->prefix) . '%';
+        // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery
+        $rows = $this->db->get_results($this->db->prepare('SHOW TABLE STATUS LIKE %s', $like), ARRAY_A);
+
+        $out = [];
+        foreach (is_array($rows) ? $rows : [] as $row) {
+            $out[(string) ($row['Name'] ?? '')] = (int) ($row['Rows'] ?? 0);
+        }
+
+        return $out;
+    }
+
     private function backtick(string $identifier): string
     {
         return '`' . str_replace('`', '``', $identifier) . '`';
     }
 
     /**
-     * The database's character set, sanitised to an identifier for SET NAMES.
-     * Falls back to utf8mb4 (the WordPress default) when unavailable.
+     * The character set the dump's bytes are in, for its SET NAMES line.
+     *
+     * That is the connection's charset, not the database's: every row is read
+     * through wpdb, so its bytes arrive in whatever wpdb set on the connection
+     * (utf8mb4 on any current site). This used to report
+     * @@character_set_database, which is latin1 or utf8mb3 on plenty of older
+     * hosts while the tables themselves are utf8mb4. The dump then declared
+     * latin1 over UTF-8 bytes and every non-ASCII character came back
+     * double-encoded on restore, the safety rollback included.
      */
     public function charset(): string
     {
-        // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery
-        $charset = (string) $this->db->get_var('SELECT @@character_set_database');
-        $charset = preg_replace('/[^a-z0-9_]/i', '', $charset) ?: '';
+        $charset = preg_replace('/[^a-z0-9_]/i', '', (string) $this->db->charset) ?: '';
 
         return '' !== $charset ? $charset : 'utf8mb4';
+    }
+
+    /**
+     * Dump the SQL preamble (settings, charset, foreign key check disable).
+     *
+     * @param resource $handle
+     */
+    public function dumpHeader($handle): void
+    {
+        $this->write($handle, "-- Migrator SQL dump\n");
+        $this->write($handle, "SET SQL_MODE='NO_AUTO_VALUE_ON_ZERO';\n");
+        // Pin the connection charset so multibyte data (for example Polish or any
+        // UTF-8 content) imports correctly on a server with a different default.
+        $this->write($handle, "SET NAMES {$this->charset()};\n");
+        $this->write($handle, "SET FOREIGN_KEY_CHECKS=0;\n\n");
+    }
+
+    /**
+     * Dump the SQL postamble (re-enable foreign key checks).
+     *
+     * @param resource $handle
+     */
+    public function dumpFooter($handle): void
+    {
+        $this->write($handle, "SET FOREIGN_KEY_CHECKS=1;\n");
+    }
+
+    /**
+     * Dump all view definitions to a stream.
+     *
+     * @param resource $handle
+     * @param string[] $skip
+     */
+    public function dumpViews($handle, array $skip = []): void
+    {
+        foreach ($this->views() as $view) {
+            if (in_array($view, $skip, true)) {
+                continue;
+            }
+            $this->dumpView($view, $handle);
+        }
     }
 
     /**
@@ -149,12 +217,7 @@ final class Dumper
      */
     public function dumpAll(array $tables, $handle, array $where = [], array $skip = []): void
     {
-        $this->write($handle, "-- Migrator SQL dump\n");
-        $this->write($handle, "SET SQL_MODE='NO_AUTO_VALUE_ON_ZERO';\n");
-        // Pin the connection charset so multibyte data (for example Polish or any
-        // UTF-8 content) imports correctly on a server with a different default.
-        $this->write($handle, "SET NAMES {$this->charset()};\n");
-        $this->write($handle, "SET FOREIGN_KEY_CHECKS=0;\n\n");
+        $this->dumpHeader($handle);
 
         foreach ($tables as $table) {
             $table = (string) $table;
@@ -164,18 +227,9 @@ final class Dumper
             $this->dumpTable($table, $handle, $where[$table] ?? null);
         }
 
-        // Views are created after every base table, since they reference them.
-        // The exclusion list is built from SHOW TABLES, which lists views next to
-        // base tables, so a merchant could tick a view and still find its
-        // definition in the archive. The skip list applies here too.
-        foreach ($this->views() as $view) {
-            if (in_array($view, $skip, true)) {
-                continue;
-            }
-            $this->dumpView($view, $handle);
-        }
+        $this->dumpViews($handle, $skip);
 
-        $this->write($handle, "SET FOREIGN_KEY_CHECKS=1;\n");
+        $this->dumpFooter($handle);
     }
 
     /**
@@ -260,89 +314,89 @@ final class Dumper
      */
     public function dumpTable(string $table, $handle, ?string $where = null, ?string $outputTable = null): void
     {
+        $cursor = null;
+        do {
+            $cursor = $this->dumpTableChunk($table, $handle, $where, $cursor, null, $outputTable);
+        } while (null !== $cursor);
+    }
+
+    /**
+     * Dump a slice of a table's structure and rows within the given time budget.
+     *
+     * If $cursor is null, writes DROP and CREATE statements before the first batch of rows.
+     * Returns null when the table has been completely dumped, or an updated cursor array
+     * to resume from in the next step.
+     *
+     * @param resource                  $handle
+     * @param array<string, mixed>|null $cursor
+     *
+     * @return array<string, mixed>|null
+     */
+    public function dumpTableChunk(
+        string $table,
+        $handle,
+        ?string $where = null,
+        ?array $cursor = null,
+        ?TimeBudget $budget = null,
+        ?string $outputTable = null
+    ): ?array {
         $safe = '`' . str_replace('`', '``', $table) . '`';
         $out  = null === $outputTable ? $safe : '`' . str_replace('`', '``', $outputTable) . '`';
 
-        $this->write($handle, "DROP TABLE IF EXISTS {$out};\n");
+        if (null === $cursor) {
+            $this->write($handle, "DROP TABLE IF EXISTS {$out};\n");
 
-        // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
-        $create = $this->db->get_row("SHOW CREATE TABLE {$safe}", ARRAY_N);
-        if (is_array($create) && isset($create[1])) {
-            $createSql = (string) $create[1];
-            if (null !== $outputTable) {
-                // Rename the table in its own CREATE statement (the exact
-                // back-ticked name only appears as the table identifier).
-                $createSql = str_replace($safe, $out, $createSql);
+            // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
+            $create = $this->db->get_row("SHOW CREATE TABLE {$safe}", ARRAY_N);
+            // A table dropped since the list was read (a plugin's temporary
+            // table) has nothing to back up; the DROP above is all it needs.
+            if (str_contains((string) $this->db->last_error, "doesn't exist")) {
+                return null;
             }
-            $this->write($handle, $createSql . ";\n\n");
-        }
-
-        $this->dumpRows($safe, $handle, $where, $out);
-        $this->write($handle, "\n");
-    }
-
-    /**
-     * Stream a table's rows as batched INSERT statements.
-     *
-     * @param resource $handle
-     */
-    private function dumpRows(string $safe, $handle, ?string $where = null, ?string $outSafe = null): void
-    {
-        $outSafe ??= $safe;
-        $insert  = '';
-        $started = false;
-
-        foreach ($this->readRows($safe, $where) as $row) {
-            $values = '(' . $this->rowValues($row) . ')';
-
-            if (! $started) {
-                $insert  = $this->insertPrefix($outSafe, array_keys($row)) . $values;
-                $started = true;
-            } else {
-                $insert .= ',' . $values;
-            }
-
-            if (strlen($insert) >= $this->maxInsertBytes) {
-                $this->write($handle, $insert . ";\n");
-                $insert  = '';
-                $started = false;
+            $this->failOnQueryError($safe);
+            if (is_array($create) && isset($create[1])) {
+                $createSql = (string) $create[1];
+                if (null !== $outputTable) {
+                    // Rename the table in its own CREATE statement (the exact
+                    // back-ticked name only appears as the table identifier).
+                    $createSql = str_replace($safe, $out, $createSql);
+                }
+                $this->write($handle, $createSql . ";\n\n");
             }
         }
 
-        if ($started && '' !== $insert) {
-            $this->write($handle, $insert . ";\n");
-        }
-    }
-
-    /**
-     * Read a table in bounded batches.
-     *
-     * Paging by OFFSET over a live site skips rows: delete a row the walk has
-     * already passed and every later row shifts one place towards the start, so
-     * the row that lands on the next offset boundary is never read and never
-     * reaches the backup. Nothing reports it. Expiring transients, WooCommerce
-     * sessions and abandoned carts delete rows constantly, so this is ordinary
-     * traffic and not a rare race.
-     *
-     * So batches are cut by primary key instead: each one asks for the rows
-     * AFTER the last key already read, which no concurrent delete can move. An
-     * insert during the walk either lands after the cursor (and is included) or
-     * before it (and is not), but nothing existing is ever skipped.
-     *
-     * @return \Generator<array<string, scalar|null>>
-     */
-    private function readRows(string $safe, ?string $where): \Generator
-    {
         $keys = $this->primaryKeyColumns($safe);
 
-        if ([] === $keys) {
-            yield from $this->readRowsByOffset($safe, $where);
-
-            return;
+        if ([] !== $keys) {
+            return $this->dumpRowsPkChunk($safe, $out, $handle, $keys, $where, $cursor, $budget);
         }
 
-        $columns = implode(',', array_map([$this, 'backtick'], $keys));
-        $cursor  = null;
+        return $this->dumpRowsOffsetChunk($safe, $out, $handle, $where, $cursor, $budget);
+    }
+
+    /**
+     * @param resource                  $handle
+     * @param string[]                  $keys
+     * @param array<string, mixed>|null $cursor
+     *
+     * @return array<string, mixed>|null
+     */
+    private function dumpRowsPkChunk(
+        string $safe,
+        string $outSafe,
+        $handle,
+        array $keys,
+        ?string $where,
+        ?array $cursor,
+        ?TimeBudget $budget
+    ): ?array {
+        $columns  = implode(',', array_map([$this, 'backtick'], $keys));
+        $pkCursor = isset($cursor['last']) && is_array($cursor['last']) ? $this->decodeKey($cursor['last']) : null;
+        $rowsDone = (int) ($cursor['rows'] ?? 0);
+
+        $insert  = '';
+        $started = false;
+        $done    = false;
 
         do {
             $clauses = [];
@@ -351,11 +405,11 @@ final class Dumper
             if (null !== $where && '' !== $where) {
                 $clauses[] = "({$where})";
             }
-            if (null !== $cursor) {
+            if (null !== $pkCursor) {
                 // Row-constructor comparison, so a composite key is paged as one
                 // ordered tuple rather than column by column.
                 $clauses[] = "({$columns}) > (" . implode(',', array_fill(0, count($keys), '%s')) . ')';
-                $args      = $cursor;
+                $args      = $pkCursor;
             }
 
             $sql = "SELECT * FROM {$safe}"
@@ -366,38 +420,91 @@ final class Dumper
 
             // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery
             $rows = $this->db->get_results($this->db->prepare($sql, $args), ARRAY_A);
+            $this->failOnQueryError($safe);
 
             if (! is_array($rows) || [] === $rows) {
-                return;
+                $done = true;
+                break;
             }
 
             foreach ($rows as $row) {
                 /** @var array<string, scalar|null> $row */
-                yield $row;
+                $values = '(' . $this->rowValues($row) . ')';
+
+                if (! $started) {
+                    $insert  = $this->insertPrefix($outSafe, array_keys($row)) . $values;
+                    $started = true;
+                } else {
+                    $insert .= ',' . $values;
+                }
+
+                if (strlen($insert) >= $this->maxInsertBytes) {
+                    $this->write($handle, $insert . ";\n");
+                    $insert  = '';
+                    $started = false;
+                }
             }
 
-            $last   = (array) end($rows);
-            $cursor = [];
+            $rowsDone += count($rows);
+            $last      = (array) end($rows);
+            $pkCursor  = [];
             foreach ($keys as $key) {
-                $cursor[] = (string) ($last[$key] ?? '');
+                $pkCursor[] = (string) ($last[$key] ?? '');
             }
-        } while (count($rows) === $this->batchSize);
+
+            if (count($rows) < $this->batchSize) {
+                $done = true;
+                break;
+            }
+
+            if (null !== $budget && $budget->expired()) {
+                break;
+            }
+        } while (true);
+
+        if ($started && '' !== $insert) {
+            $this->write($handle, $insert . ";\n");
+        }
+
+        if ($done) {
+            $this->write($handle, "\n");
+
+            return null;
+        }
+
+        return [
+            'last' => $this->encodeKey($pkCursor),
+            'rows' => $rowsDone,
+        ];
     }
 
     /**
-     * The fallback for a table with no primary key, where there is no column the
-     * batches can be cut on. It pages by offset, which is only safe while no row
-     * is deleted underneath it, so the row count is taken before and after: a
-     * table that shrank during the walk may have skipped rows, and the dump
-     * stops rather than writing an archive that quietly lacks them.
+     * @param resource                  $handle
+     * @param array<string, mixed>|null $cursor
      *
-     * @return \Generator<array<string, scalar|null>>
+     * @return array<string, mixed>|null
      */
-    private function readRowsByOffset(string $safe, ?string $where): \Generator
-    {
+    private function dumpRowsOffsetChunk(
+        string $safe,
+        string $outSafe,
+        $handle,
+        ?string $where,
+        ?array $cursor,
+        ?TimeBudget $budget
+    ): ?array {
         $filter = (null !== $where && '' !== $where) ? " WHERE {$where}" : '';
-        $before = $this->countRows($safe, $filter);
-        $offset = 0;
+
+        if (null === $cursor) {
+            $before = $this->countRows($safe, $filter);
+            $offset = 0;
+        } else {
+            $before = (int) ($cursor['before'] ?? $this->countRows($safe, $filter));
+            $offset = (int) ($cursor['offset'] ?? 0);
+        }
+
+        $insert  = '';
+        $started = false;
+        $done    = false;
 
         do {
             // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
@@ -405,23 +512,104 @@ final class Dumper
                 $this->db->prepare("SELECT * FROM {$safe}{$filter} LIMIT %d OFFSET %d", $this->batchSize, $offset),
                 ARRAY_A,
             );
+            $this->failOnQueryError($safe);
 
             if (! is_array($rows) || [] === $rows) {
+                $done = true;
                 break;
             }
 
             foreach ($rows as $row) {
                 /** @var array<string, scalar|null> $row */
-                yield $row;
+                $values = '(' . $this->rowValues($row) . ')';
+
+                if (! $started) {
+                    $insert  = $this->insertPrefix($outSafe, array_keys($row)) . $values;
+                    $started = true;
+                } else {
+                    $insert .= ',' . $values;
+                }
+
+                if (strlen($insert) >= $this->maxInsertBytes) {
+                    $this->write($handle, $insert . ";\n");
+                    $insert  = '';
+                    $started = false;
+                }
             }
 
-            $offset += $this->batchSize;
-        } while (count($rows) === $this->batchSize);
+            $offset += count($rows);
 
-        if ($this->countRows($safe, $filter) < $before) {
+            if (count($rows) < $this->batchSize) {
+                $done = true;
+                break;
+            }
+
+            if (null !== $budget && $budget->expired()) {
+                break;
+            }
+        } while (true);
+
+        if ($started && '' !== $insert) {
+            $this->write($handle, $insert . ";\n");
+        }
+
+        if ($done) {
+            if ($this->countRows($safe, $filter) < $before) {
+                throw new \RuntimeException(esc_html(sprintf(
+                    'Migrator: rows were deleted from %s while it was being dumped, and it has no primary key to page on, so the dump may be missing rows. The backup was stopped.',
+                    $safe
+                )));
+            }
+
+            $this->write($handle, "\n");
+
+            return null;
+        }
+
+        return [
+            'offset' => $offset,
+            'before' => $before,
+            'rows'   => $offset,
+        ];
+    }
+
+    /**
+     * The cursor is saved in a wp_options row, a utf8mb4 column. A binary key
+     * value is not valid UTF-8 there, and wpdb refuses or mangles it, so key
+     * values travel base64-encoded.
+     *
+     * @param string[] $key
+     *
+     * @return string[]
+     */
+    private function encodeKey(array $key): array
+    {
+        return array_map('base64_encode', $key);
+    }
+
+    /**
+     * @param array<mixed> $key
+     *
+     * @return string[]
+     */
+    private function decodeKey(array $key): array
+    {
+        return array_values(array_map(static fn ($v): string => (string) base64_decode((string) $v, true), $key));
+    }
+
+    /**
+     * wpdb answers a failed SELECT (a statement timeout, a lock wait) with an
+     * empty result, which would otherwise read as the end of the table and
+     * leave a backup that restores the table empty. Stop the backup instead.
+     */
+    private function failOnQueryError(string $table): void
+    {
+        $error = isset($this->db->last_error) ? (string) $this->db->last_error : '';
+        if ('' !== $error) {
             throw new \RuntimeException(esc_html(sprintf(
-                'Migrator: rows were deleted from %s while it was being dumped, and it has no primary key to page on, so the dump may be missing rows. The backup was stopped.',
-                $safe
+                'Migrator: reading %s failed (%s). The backup was stopped so it does not hold an incomplete table.',
+                $table,
+                $error
             )));
         }
     }
@@ -480,7 +668,13 @@ final class Dumper
             if (null === $value) {
                 $out[] = 'NULL';
             } else {
-                $out[] = "'" . $this->db->_real_escape((string) $value) . "'";
+                // _real_escape() swaps every % for this request's placeholder
+                // hash (it exists to protect prepare()), and nothing downstream
+                // swaps it back: the dump left this request carrying the hash, so
+                // every % in the site ("/%postname%/", "50% off", a serialized
+                // %1$s whose byte length then no longer matched) came back as a
+                // 66-character token on restore.
+                $out[] = "'" . $this->db->remove_placeholder_escape($this->db->_real_escape((string) $value)) . "'";
             }
         }
 
@@ -492,7 +686,10 @@ final class Dumper
      */
     private function write($handle, string $sql): void
     {
-        if (false === fwrite($handle, $sql)) {
+        // A full disk makes fwrite() write what fits and return the short
+        // count; only checking for false let the dump end mid-statement.
+        $written = fwrite($handle, $sql);
+        if (false === $written || $written < strlen($sql)) {
             throw new \RuntimeException('Migrator: failed writing SQL dump (disk full?).');
         }
     }

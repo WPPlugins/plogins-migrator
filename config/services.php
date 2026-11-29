@@ -29,6 +29,7 @@ return static function (Container $c): void {
     });
 
     $c->singleton(Page::class, static fn (): Page => new Page());
+    $c->singleton(\Migrator\Reprint\Source::class, static fn (): \Migrator\Reprint\Source => new \Migrator\Reprint\Source());
 
     $c->singleton(Ajax::class, static fn (Container $c): Ajax => new Ajax(
         $c->get(ExportPipeline::class),
@@ -39,6 +40,12 @@ return static function (Container $c): void {
         $c->get(Workspace::class),
     ));
 
+    $c->singleton(\Migrator\Admin\Rollback::class, static fn (Container $c): \Migrator\Admin\Rollback => new \Migrator\Admin\Rollback(
+        $c->get(BackupRunner::class),
+    ));
+    $c->singleton(\Migrator\Admin\DeployPage::class, static fn (Container $c): \Migrator\Admin\DeployPage => new \Migrator\Admin\DeployPage(
+        $c->get(Workspace::class),
+    ));
     $c->singleton(Scheduler::class, static fn (Container $c): Scheduler => new Scheduler(
         $c->get(BackupRunner::class),
     ));
